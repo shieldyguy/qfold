@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the sheetkernel binary against an OpenCascade install.
 #   OCCT_DIR=/path/to/occt/install kernel/build.sh
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"   # run as `sh kernel/build.sh`: carry on in bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # scripts/bootstrap.sh puts it in .occt/install (Linux); on a Mac, Homebrew's opencascade is found by itself.
