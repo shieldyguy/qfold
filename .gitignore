@@ -8,3 +8,4 @@ kernel/build/
 /out_*/
 work/
 stl/
+.venv/

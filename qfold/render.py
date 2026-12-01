@@ -7,7 +7,9 @@ Good enough for an agent (or a person on a phone) to see what it built.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 import struct
 from pathlib import Path
 
@@ -25,6 +27,36 @@ def read_stl(path: Path) -> np.ndarray:
     rec = np.frombuffer(data[84:84 + 50 * n], dtype=np.dtype(
         [("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
     return rec["v"].astype(float)
+
+
+_LIB = Path(__file__).resolve().parent.parent / "kernel" / "build" / "libqraster.so"
+_lib = False  # not looked for yet
+
+
+def _raster():
+    """kernel/raster.c, when it has been built: the triangle loop below, in C."""
+    global _lib
+    if _lib is False:
+        _lib = None
+        if _LIB.exists() and os.environ.get("QFOLD_RASTER") != "python":
+            try:
+                _lib = ctypes.CDLL(str(_LIB))
+                _lib.qfold_raster.restype = None
+            except OSError:
+                _lib = None
+    return _lib
+
+
+def _c_raster(n, X, Y, Z, nrm, shade, keep, base, mid, W, H, depth, color, nbuf, idbuf):
+    dbl = lambda a: np.ascontiguousarray(a, dtype=np.float64)
+    ptr = lambda a, t: a.ctypes.data_as(ctypes.POINTER(t))
+    X, Y, Z, nrm, shade, base = (dbl(a) for a in (X, Y, Z, nrm, shade, base))
+    keep = np.ascontiguousarray(keep, dtype=np.uint8)
+    D, U8, I32 = ctypes.c_double, ctypes.c_uint8, ctypes.c_int32
+    _lib.qfold_raster(ctypes.c_long(n), ptr(X, D), ptr(Y, D), ptr(Z, D), ptr(nrm, D),
+                      ptr(shade, D), ptr(keep, U8), ptr(base, D), I32(mid),
+                      ctypes.c_long(W), ctypes.c_long(H), ptr(depth, D), ptr(color, D),
+                      ptr(nbuf, D), ptr(idbuf, I32))
 
 
 def _view_basis(toward, up=(0, 0, 1)):
@@ -69,6 +101,10 @@ def render(meshes, toward=(1.0, -1.3, 0.9), size=(1400, 1000), ss=2, margin=0.06
         facing = nrm @ t
         nrm[facing < 0] *= -1  # thin sheets: shade both sides
         shade = 0.28 + 0.62 * np.clip(nrm @ Lw, 0, 1) + 0.10 * np.clip(nrm @ t, 0, 1)
+        if _raster() is not None:
+            _c_raster(tris.shape[0], X, Y, Z, nrm, shade, keep, base, mid, W, H,
+                      depth, color, nbuf, idbuf)
+            continue
         for i in np.nonzero(keep)[0]:
             x, y, z = X[i], Y[i], Z[i]
             x0, x1 = max(int(math.floor(x.min())), 0), min(int(math.ceil(x.max())), W - 1)
