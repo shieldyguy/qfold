@@ -23,5 +23,10 @@ ${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -I"$inc" \
 echo "built $here/build/sheetkernel"
 # The renderer's inner loop (qfold/render.py loads it; without it the pictures are the same, minutes slower).
 # -ffp-contract=off: no fused multiply-add, so it rounds as numpy does.
-${CC:-cc} -O2 -ffp-contract=off -shared -fPIC "$here/raster.c" -o "$here/build/libqraster.so" -lm
-echo "built $here/build/libqraster.so"
+# Never a reason for the build to fail: without a C compiler the renders are only slower.
+if ${CC:-cc} -O2 -ffp-contract=off -shared -fPIC "$here/raster.c" -o "$here/build/libqraster.so" -lm; then
+  echo "built $here/build/libqraster.so"
+else
+  rm -f "$here/build/libqraster.so"
+  echo "no libqraster.so (no C compiler?): renders use the Python loop, the same pictures, slower" >&2
+fi
