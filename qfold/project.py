@@ -32,6 +32,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -53,6 +54,11 @@ def _unit(v):
 ISO = _unit((1.0, -1.25, 0.95))
 MOUNT_TOL = {"radial": 0.05, "axial": 0.05, "angle_deg": 0.1}
 OVERLAP_TOL = 1e-6  # mm³: below this two parts don't overlap
+# A closest distance is found exactly when it is within this of its limit;
+# farther than that the report says "at least". QFOLD_EXACT=1: always exact
+# (the search between two far-apart, detailed parts can take seconds each).
+EXACT_WITHIN = 5.0
+EXACT_ALWAYS = os.environ.get("QFOLD_EXACT") == "1"
 SELF_TOL = 1e-9  # relative; fused vs unfused volume, and the bend allowance identity
 VIEWS = {"top": ((0, 0, 1), (1, 0, 0)), "front": ((0, -1, 0), (1, 0, 0)),
          "right": ((1, 0, 0), (0, 1, 0)), "back": ((0, 1, 0), (-1, 0, 0))}
@@ -257,26 +263,43 @@ class Project:
                 pairs.append(("no part overlaps another", name, mine, rest, "apart", None))
         return pairs
 
+    def _pair_jobs(self, pairs) -> list[dict]:
+        """The kernel's question for each pair. A closest distance is wanted
+        exactly only where it could decide the check or comes near to: past
+        EXACT_WITHIN beyond the pair's limit the kernel may answer "at least"
+        (from the parts' boxes), which costs it nothing."""
+        r = self.rules.resolve(self.rule.T, self.rule.R)
+        need = {"clear": lambda lim: lim if lim is not None else r.min_clearance,
+                "seated": lambda lim: r.seated, "self_gap": lambda lim: r.min_clearance}
+        out = []
+        for _, _, a, b, rule, lim in pairs:
+            q = {"a": a, "b": b, "distance": rule in need}
+            if rule in need and not EXACT_ALWAYS:
+                q["enough"] = need[rule](lim) + EXACT_WITHIN
+            out.append(q)
+        return out
+
     def _fit_checks(self, res_pairs: list[dict], pairs, rep: dfm.Report) -> None:
         r = self.rules.resolve(self.rule.T, self.rule.R)
         rows: dict[str, list] = {}
         for (check, item, _, _, rule, lim), pr in zip(pairs, res_pairs):
             rows.setdefault(check, []).append(
-                (item, rule, pr["interference_volume"], pr["min_distance"], lim))
+                (item, rule, pr["interference_volume"], pr["min_distance"], lim,
+                 bool(pr.get("at_least"))))
         for check, items in rows.items():
-            kinds = {k for _, k, _, _, _ in items}
+            kinds = {k for _, k, *_ in items}
             if kinds == {"clear"}:
-                for _, _, ov, dist, lim in items:
+                for _, _, ov, dist, lim, least in items:
                     need = lim if lim is not None else r.min_clearance
                     rep.add(check, ov < OVERLAP_TOL and dist >= need,
-                            f"overlap {ov:.6f} mm³, closest {dist:.3f} mm, need ≥ {need:g}",
-                            dist, need)
+                            f"overlap {ov:.6f} mm³, closest {'at least ' if least else ''}"
+                            f"{dist:.3f} mm, need ≥ {need:g}", dist, need)
             elif kinds <= {"seated", "no_overlap"}:
-                bad = [f"{it} overlaps {ov:.4f} mm³" for it, _, ov, _, _ in items
+                bad = [f"{it} overlaps {ov:.4f} mm³" for it, _, ov, *_ in items
                        if ov >= OVERLAP_TOL]
-                bad += [f"{it} {dist:.3f} mm off" for it, k, ov, dist, _ in items
+                bad += [f"{it} {dist:.3f} mm off" for it, k, ov, dist, *_ in items
                         if k == "seated" and ov < OVERLAP_TOL and dist > r.seated]
-                seated = [dist for _, k, _, dist, _ in items if k == "seated"]
+                seated = [dist for _, k, _, dist, *_ in items if k == "seated"]
                 worst = max(seated, default=0.0)
                 free = len(items) - len(seated)
                 rep.add(check, not bad,
@@ -285,7 +308,7 @@ class Project:
                                   + ([f"{free} clear of it"] if free else []) + ["no overlap"])
                         if not bad else "not seated: " + "; ".join(bad), worst, r.seated)
             elif kinds == {"self_gap"}:
-                bad = [f"{it} {dist:.3f} mm" for it, _, ov, dist, _ in items
+                bad = [f"{it} {dist:.3f} mm" for it, _, ov, dist, *_ in items
                        if ov >= OVERLAP_TOL or dist < r.min_clearance]
                 tight = min(items, key=lambda g: g[3])
                 rep.add(check, not bad,
@@ -293,7 +316,7 @@ class Project:
                         f"({tight[0]}), need ≥ {r.min_clearance}" if not bad
                         else "too close: " + ", ".join(bad), tight[3], r.min_clearance)
             elif kinds == {"apart"}:
-                bad = [f"{it} overlaps the rest by {ov:.4f} mm³" for it, _, ov, _, _ in items
+                bad = [f"{it} overlaps the rest by {ov:.4f} mm³" for it, _, ov, *_ in items
                        if ov >= OVERLAP_TOL]
                 rep.add(check, not bad, f"{len(items)} top-level parts, none overlapping"
                         if not bad else "; ".join(bad))
@@ -328,7 +351,7 @@ class Project:
         holes): the same ones build() runs, in about a second."""
         job = self.design.job()
         pairs = self._pairs(job)
-        job["outputs"] = {"pairs": [{"a": p[2], "b": p[3], "distance": p[4] != "apart"} for p in pairs]}
+        job["outputs"] = {"pairs": self._pair_jobs(pairs)}
         res = kernel.run(job, Path(workdir), "fit")
         rep = dfm.Report()
         self._fit_checks(res["pairs"], pairs, rep)
@@ -336,12 +359,21 @@ class Project:
         return rep
 
     # ------------------------------------------------------------ building
-    def build(self, out="out", quiet: bool = False) -> dfm.Report:
+    def build(self, out="out", quiet: bool = False, quick: bool = False) -> dfm.Report:
+        """Everything: solids, checks, flat patterns, STEP, renders, drawing.
+
+        quick=True is the build for working on a design: every check, each
+        part's STEP, the flat patterns and their DXFs, the meshes and
+        report.json, and none of what is only wanted once the design is
+        settled (the assembly STEP, the renders, the drawing and the part
+        sheets, which together are most of a build's time). The report says
+        so in its first lines, and its "quick" is true."""
         out = Path(out).resolve()
         work = out / "work"
         (out / "stl").mkdir(parents=True, exist_ok=True)
         d, parts, rep = self.design, self.sheet_parts(), dfm.Report()
 
+        kernel.lap("start")
         job = d.job()
         job["bodies"] += [kernel.flat_body(p.lay) for p in parts.values()]
         groups: dict[tuple, list[str]] = {}
@@ -357,14 +389,16 @@ class Project:
             "measure": [{"name": "assembly", "geom": [n for n, *_ in real]}],
             "step": [{"path": str(out / f"{p.name}.step"), "geom": p.proto, "product": p.name}
                      for p in parts.values()]
-                    + [{"path": str(out / "assembly.step"), "tree": tree}],
+                    + ([] if quick else [{"path": str(out / "assembly.step"), "tree": tree}]),
             "stl": stl,
             "flat_outline": [{"body": f"{p.name}#flat", "z": 0.0} for p in parts.values()],
             "views": [{"name": f"{p.name}_{v}", "geom": p.proto, "toward": list(t),
                        "right": list(r)} for p in parts.values() for v, (t, r) in VIEWS.items()],
-            "pairs": [{"a": p[2], "b": p[3], "distance": p[4] != "apart"} for p in pairs],
+            "pairs": self._pair_jobs(pairs),
         }
+        kernel.lap("the job written")
         res = kernel.run(job, work)
+        kernel.lap("the kernel")
         b = Build(self, out, res, rep, parts, holes=self.holes())
 
         # Each sheet metal part: the solid, both states, and the DFM rules.
@@ -388,7 +422,8 @@ class Project:
 
         vol = {k: v["volume"] for k, v in res["bodies"].items()}
         want = {f"{p.name}.step": vol[p.proto] for p in parts.values()}
-        want["assembly.step"] = sum(vol[proto] for _, proto, _, _ in real)
+        if not quick:
+            want["assembly.step"] = sum(vol[proto] for _, proto, _, _ in real)
         n_solids = sum(res["bodies"][proto]["solids"] for _, proto, _, _ in real)
         for s in res["step"]:
             name = Path(s["path"]).name
@@ -414,49 +449,62 @@ class Project:
             write_dxf(fp, path, p.lay.body.rule.material, p.lay.body.rule.T)
             rep.checks.append(check_dxf(path, fp))
 
-        meshes = [(read_stl(s["path"]), color) for color, s in zip(groups, stl)]
-        img = render(meshes, toward=ISO, size=(1500, 1080))
-        img.save(out / "render_iso.png")
-        for vname, toward in self.views.items():
-            render(meshes, toward=_unit(toward), size=(1500, 1080)).save(out / f"{vname}.png")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        b.render_png = buf.getvalue()
-        for rname, under in self.renders.items():
-            sub: dict[tuple, list[str]] = {}
-            for name, _, _, body in d.instances(under):
-                sub.setdefault(tuple(body.color), []).append(name)
-            jb = {"bodies": job["bodies"], "instances": job["instances"], "outputs": {"stl": [
-                {"path": str(out / "stl" / f"{rname}_{i}.stl"), "geom": names, "deflection": 0.04}
-                for i, names in enumerate(sub.values())]}}
-            kernel.run(jb, work, tag=rname)
-            render([(read_stl(s["path"]), c) for c, s in zip(sub, jb["outputs"]["stl"])],
-                   toward=ISO, size=(1500, 1080)).save(out / f"{rname}.png")
+        kernel.lap("checks, flat patterns, DXFs")
+        if not quick:
+            meshes = [(read_stl(s["path"]), color) for color, s in zip(groups, stl)]
+            # The views at once: a render spends its time in numpy and in C,
+            # neither of which holds the interpreter.
+            looks = {"render_iso": ISO, **{v: _unit(toward) for v, toward in self.views.items()}}
+            with ThreadPoolExecutor(max_workers=min(len(looks), os.cpu_count() or 1)) as pool:
+                imgs = dict(zip(looks, pool.map(
+                    lambda toward: render(meshes, toward=toward, size=(1500, 1080)),
+                    looks.values())))
+            for vname, im in imgs.items():
+                im.save(out / f"{vname}.png")
+            img = imgs["render_iso"]
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            b.render_png = buf.getvalue()
+            for rname, under in self.renders.items():
+                sub: dict[tuple, list[str]] = {}
+                for name, _, _, body in d.instances(under):
+                    sub.setdefault(tuple(body.color), []).append(name)
+                jb = {"bodies": job["bodies"], "instances": job["instances"], "outputs": {"stl": [
+                    {"path": str(out / "stl" / f"{rname}_{i}.stl"), "geom": names, "deflection": 0.04}
+                    for i, names in enumerate(sub.values())]}}
+                kernel.run(jb, work, tag=rname)
+                render([(read_stl(s["path"]), c) for c, s in zip(sub, jb["outputs"]["stl"])],
+                       toward=ISO, size=(1500, 1080)).save(out / f"{rname}.png")
 
-        part_sheets = (self.part_sheets(b) if self.part_sheets
-                       else [sheets.sheet_part(b, p) for p in parts.values()])
-        all_sheets = [sheets.sheet_assembly(b), *part_sheets, sheets.sheet_holes(b),
-                      sheets.sheet_checks(b)]
-        pdfs = []
-        for i, sh in enumerate(all_sheets, 1):
-            svg = work / f"sheet{i}.svg"
-            svg.write_text(sh.svg().replace(SHEET_NO, f"{i} of {len(all_sheets)}"))
-            pdf = work / f"sheet{i}.pdf"
-            subprocess.run(["rsvg-convert", "-f", "pdf", "-o", str(pdf), str(svg)], check=True)
-            pdfs.append(str(pdf))
-        drawing = out / f"{self.name}_drawing.pdf"
-        subprocess.run(["qpdf", "--empty", "--pages", *pdfs, "--", str(drawing)], check=True)
-        prev = out / "preview"
-        prev.mkdir(exist_ok=True)
-        for old in prev.glob("sheet-*.png"):
-            old.unlink()
-        subprocess.run(["pdftoppm", "-png", "-r", "110", str(drawing), str(prev / "sheet")],
-                       check=True)
+            kernel.lap("renders")
+            part_sheets = (self.part_sheets(b) if self.part_sheets
+                           else [sheets.sheet_part(b, p) for p in parts.values()])
+            kernel.lap("part sheets (the project's own, if it has them)")
+            all_sheets = [sheets.sheet_assembly(b), *part_sheets, sheets.sheet_holes(b),
+                          sheets.sheet_checks(b)]
+            pdfs = []
+            for i, sh in enumerate(all_sheets, 1):
+                svg = work / f"sheet{i}.svg"
+                svg.write_text(sh.svg().replace(SHEET_NO, f"{i} of {len(all_sheets)}"))
+                pdf = work / f"sheet{i}.pdf"
+                subprocess.run(["rsvg-convert", "-f", "pdf", "-o", str(pdf), str(svg)], check=True)
+                pdfs.append(str(pdf))
+            drawing = out / f"{self.name}_drawing.pdf"
+            subprocess.run(["qpdf", "--empty", "--pages", *pdfs, "--", str(drawing)], check=True)
+            prev = out / "preview"
+            prev.mkdir(exist_ok=True)
+            for old in prev.glob("sheet-*.png"):
+                old.unlink()
+            subprocess.run(["pdftoppm", "-png", "-r", "110", str(drawing), str(prev / "sheet")],
+                           check=True)
+
+            kernel.lap("drawing sheets, PDF, previews")
 
         report = {
             "project": self.name,
             "summary": rep.summary(),
             "ok": rep.ok,
+            "quick": quick,
             "parameters": dict(self.param_rows()),
             "sheet_metal_rules": {p.name: asdict(p.lay.body.rule) for p in parts.values()},
             "shop": ({"shop": self.shop.shop, "material": self.shop.material,
@@ -474,6 +522,9 @@ class Project:
         (out / "report.json").write_text(json.dumps(report, indent=2, default=float))
         if not quiet:
             lines = [f"{self.name}: {rep.summary()}  ->  {out}"]
+            if quick:
+                lines.append("quick build: checks, part STEPs and flat patterns only; no assembly "
+                             "STEP, renders or drawing (leave quick off for those)")
             lines += [f"[{c.status:4}] {c.name}: {c.detail}" for c in rep.checks]
             try:
                 print("\n".join(lines), flush=True)

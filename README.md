@@ -182,6 +182,12 @@ Occurrences are named by path (`"lid"`, `"control_board/RV1"`), holes by
 direction. `p.check_fit(workdir)` runs only the fit checks, in about two
 seconds, for a quick answer while moving parts around.
 
+**Working on a design: `p.build(out, quick=True)`.** Every check, each part's
+STEP, the flat patterns and `report.json`, and none of what is only wanted
+once the design is settled: the assembly STEP, the renders and the drawing.
+With the kernel keeping what it has worked out (below), a change to one part
+of a large assembly is checked again in seconds. See Speed.
+
 **7. Look at the result.** Checks prove the model is consistent, not that it
 is what you meant: a hole in the wrong place passes them all. Read the
 "Holes as assembled" sheet (or `holes` in `report.json`), which lists every
@@ -220,6 +226,34 @@ board part and every board part a hole.
 The tests break designs on purpose to show the checks bite: a
 self-intersecting corner, bends meeting without relief, a hole crossing an
 edge, and single parts lifted, slid or pushed in by fractions of a millimetre.
+
+## Speed
+
+A build asks the kernel thousands of small questions (how big is this, do
+these two overlap, how far apart are they). Three things keep that short, and
+none changes an answer:
+
+- **All the cores.** The shapes are built once and the questions are shared
+  out among forked workers. `QFOLD_JOBS=1` runs them in one process.
+- **Nothing asked twice.** The kernel keeps each shape it builds or reads and
+  each answer, named by a hash of exactly what it was asked of: the bodies'
+  definitions (for a STEP file its path, size and time) and where they stand.
+  Change one part and only the questions that involve it are worked out
+  again. The folder is `~/.cache/qfold`, or `QFOLD_CACHE`; `QFOLD_CACHE=off`
+  keeps nothing. It can be deleted at any time, at the cost of one slow build.
+- **Distances only as exact as they matter.** Whether two parts overlap is
+  always worked out exactly. The closest distance between them is found
+  exactly when it is within 5 mm of the check's limit; farther than that the
+  report says `closest at least 23.9 mm`, a bound from the parts' boxes that
+  is never more than the true distance. (The exact search between two
+  detailed parts 30 mm apart takes seconds and decides nothing.)
+  `QFOLD_EXACT=1` makes every distance exact.
+
+`QFOLD_TIME=1` prints the seconds each stage of a build took.
+
+On a keybed case with four boards in it (343 solids, 213 fit checks) a full
+build went from 12.5 minutes to 62 s the first time and 36 s after, and
+`quick=True` after a change to one sheet metal part takes 5 s.
 
 ## How it works
 
@@ -356,6 +390,9 @@ source once and point the kernel at it. This takes about 40 minutes on 2 cores:
 scripts/build_occt.sh .occt
 kernel/build.sh                # uses .occt/install by default, or set OCCT_DIR
 ```
+
+On a Mac there is no prebuilt OpenCascade: `brew install opencascade qpdf
+librsvg poppler`, then `kernel/build.sh` (it finds Homebrew's) and the tests.
 
 `build_occt.sh` and `bootstrap.sh` share `.occt/install`. Bootstrap refuses to
 touch an `.occt/install` that isn't its own prebuilt checkout, so it never

@@ -12,7 +12,9 @@
 //   instances  a body placed in the world by a 3x4 matrix (an occurrence)
 //   outputs    STEP (one shape, or a named assembly tree), each read back to
 //              verify; STL meshes; measurements; flat-pattern outlines;
-//              hidden-line views; interference and clearance between groups;
+//              hidden-line views; interference and clearance between groups
+//              (a pair's "enough": a distance at or past it need not be exact,
+//              and comes back as a lower bound marked "at_least");
 //              the product tree of STEP files, for insert.
 //
 // Wherever an output names geometry it may give an instance name, a body name
@@ -48,6 +50,8 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRep_Builder.hxx>
+#include <BinTools.hxx>
+#include <Standard_Version.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <GCPnts_TangentialDeflection.hxx>
@@ -95,16 +99,28 @@
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
+
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------------------
 // Minimal JSON reader (objects, arrays, numbers, strings, booleans, null).
@@ -583,30 +599,84 @@ static double volumeOf(const TopoDS_Shape& s) {
   return g.Mass();
 }
 
-static std::string measureJson(const TopoDS_Shape& s) {
+// Text that reads back to the same double.
+static std::string exact(double x) {
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%.17g", x);
+  return buf;
+}
+
+struct Measure {
+  bool valid = true;
+  double volume = 0, area = 0;
+  double com[3] = {0, 0, 0}, bbox[6] = {0, 0, 0, 0, 0, 0};
+  long solids = 0, faces = 0, edges = 0;
+
+  // Several shapes measured apart, as one: volumes and counts add, the boxes join.
+  void add(const Measure& m) {
+    const double v = volume + m.volume;
+    for (int i = 0; i < 3; ++i) {
+      com[i] = v != 0 ? (com[i] * volume + m.com[i] * m.volume) / v : 0.0;
+      bbox[i] = std::min(bbox[i], m.bbox[i]);
+      bbox[i + 3] = std::max(bbox[i + 3], m.bbox[i + 3]);
+    }
+    valid = valid && m.valid;
+    volume = v;
+    area += m.area;
+    solids += m.solids;
+    faces += m.faces;
+    edges += m.edges;
+  }
+  std::string pack() const {
+    std::string s = valid ? "1" : "0";
+    for (double x : {volume, area, com[0], com[1], com[2], bbox[0], bbox[1], bbox[2], bbox[3],
+                     bbox[4], bbox[5]})
+      s += " " + exact(x);
+    return s + " " + std::to_string(solids) + " " + std::to_string(faces) + " " +
+           std::to_string(edges);
+  }
+  static Measure unpack(const std::string& s) {
+    Measure m;
+    std::istringstream in(s);
+    int v = 0;
+    in >> v >> m.volume >> m.area >> m.com[0] >> m.com[1] >> m.com[2];
+    for (double& x : m.bbox) in >> x;
+    in >> m.solids >> m.faces >> m.edges;
+    if (!in) throw std::runtime_error("measure: unreadable worker result");
+    m.valid = v != 0;
+    return m;
+  }
+  std::string json() const {
+    std::ostringstream o;
+    o << "{\"valid\":" << (valid ? "true" : "false") << ",\"volume\":" << fmt(volume)
+      << ",\"area\":" << fmt(area) << ",\"com\":[" << fmt(com[0]) << "," << fmt(com[1]) << ","
+      << fmt(com[2]) << "],\"bbox\":[" << fmt(bbox[0]) << "," << fmt(bbox[1]) << ","
+      << fmt(bbox[2]) << "," << fmt(bbox[3]) << "," << fmt(bbox[4]) << "," << fmt(bbox[5])
+      << "],\"solids\":" << solids << ",\"faces\":" << faces << ",\"edges\":" << edges << "}";
+    return o.str();
+  }
+};
+
+static Measure measureOf(const TopoDS_Shape& s) {
+  Measure m;
   GProp_GProps vp, sp;
   BRepGProp::VolumeProperties(s, vp);  // for the centre of mass
-  const double volume = volumeOf(s);
+  m.volume = volumeOf(s);
   BRepGProp::SurfaceProperties(s, sp);
+  m.area = sp.Mass();
+  const gp_Pnt c = vp.CentreOfMass();
+  m.com[0] = c.X(), m.com[1] = c.Y(), m.com[2] = c.Z();
   Bnd_Box bb;
   BRepBndLib::AddOptimal(s, bb, Standard_False, Standard_False);
-  double x0, y0, z0, x1, y1, z1;
-  bb.Get(x0, y0, z0, x1, y1, z1);
-  int nSolids = 0, nFaces = 0, nEdges = 0;
-  for (TopExp_Explorer e(s, TopAbs_SOLID); e.More(); e.Next()) ++nSolids;
+  bb.Get(m.bbox[0], m.bbox[1], m.bbox[2], m.bbox[3], m.bbox[4], m.bbox[5]);
+  for (TopExp_Explorer e(s, TopAbs_SOLID); e.More(); e.Next()) ++m.solids;
   TopTools_IndexedMapOfShape fm, em;
   TopExp::MapShapes(s, TopAbs_FACE, fm);
   TopExp::MapShapes(s, TopAbs_EDGE, em);
-  nFaces = fm.Extent();
-  nEdges = em.Extent();
-  BRepCheck_Analyzer chk(s);
-  std::ostringstream o;
-  o << "{\"valid\":" << (chk.IsValid() ? "true" : "false") << ",\"volume\":" << fmt(volume)
-    << ",\"area\":" << fmt(sp.Mass()) << ",\"com\":" << pt3(vp.CentreOfMass())
-    << ",\"bbox\":[" << fmt(x0) << "," << fmt(y0) << "," << fmt(z0) << "," << fmt(x1) << ","
-    << fmt(y1) << "," << fmt(z1) << "],\"solids\":" << nSolids << ",\"faces\":" << nFaces
-    << ",\"edges\":" << nEdges << "}";
-  return o.str();
+  m.faces = fm.Extent();
+  m.edges = em.Extent();
+  m.valid = BRepCheck_Analyzer(s).IsValid();
+  return m;
 }
 
 static void discretize(const TopoDS_Edge& e, std::vector<gp_Pnt>& out) {
@@ -970,6 +1040,237 @@ static void writeStl(const TopoDS_Shape& s, const std::string& path, double defl
 }
 
 // ---------------------------------------------------------------------------
+// What was worked out before. A case is changed a little and built again, and
+// most of the questions a build asks have the answers they had last time: a
+// part that did not change measures the same, and two parts that did not
+// change or move are as far apart as they were. So a body's shape is kept
+// under a hash of everything that defines it (for a STEP file: its path, size
+// and time), and an answer under the hashes of the shapes it was asked of and
+// where they stand. The job's "cache" names the folder; without it nothing is
+// kept or looked up. Nothing here is trusted across kernel or OpenCascade
+// versions: both are in every hash.
+
+static const char* CACHE_SALT = "sheetkernel 2|" OCC_VERSION_COMPLETE "|";
+
+static std::string hashOf(const std::string& s) {
+  unsigned long long h[2] = {1469598103934665603ULL, 0x9e3779b97f4a7c15ULL};
+  for (unsigned char c : s) {
+    h[0] = (h[0] ^ c) * 1099511628211ULL;
+    h[1] = (h[1] ^ c) * 0x100000001b3ULL + 0x632be59bd9b4e019ULL;
+  }
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%016llx%016llx", h[0], h[1]);
+  return buf;
+}
+
+// A JSON value as text that is the same whenever the value is.
+static void canon(const J& v, std::string& o, const char* skip = nullptr) {
+  char buf[40];
+  switch (v.kind) {
+    case J::NUL: o += "n"; break;
+    case J::BOOL: o += v.b ? "t" : "f"; break;
+    case J::NUM: std::snprintf(buf, sizeof buf, "%.17g", v.n); o += buf; break;
+    case J::STR: o += "\"" + v.s + "\""; break;
+    case J::ARR:
+      o += "[";
+      for (const J& x : v.a) { canon(x, o); o += ","; }
+      o += "]";
+      break;
+    case J::OBJ:
+      o += "{";
+      for (const auto& kv : v.o) {
+        if (skip && kv.first == skip) continue;
+        o += kv.first + ":";
+        canon(kv.second, o);
+        o += ",";
+      }
+      o += "}";
+      break;
+  }
+}
+
+struct Cache {
+  bool on = false;
+  std::string dir;
+  std::unordered_map<std::string, std::string> have;
+  std::string fresh;
+  size_t hits = 0, misses = 0;
+
+  void open(const std::string& d) {
+    std::error_code ec;
+    std::filesystem::create_directories(d + "/shape", ec);
+    if (ec) return;  // a folder that cannot be made: work without
+    dir = d;
+    on = true;
+    std::ifstream in(dir + "/answers.txt");
+    std::string line;
+    while (std::getline(in, line)) {
+      const size_t tab = line.find('\t');
+      if (tab != std::string::npos) have[line.substr(0, tab)] = line.substr(tab + 1);
+    }
+  }
+  bool get(const std::string& key, std::string& val) {
+    if (!on || key.empty()) return false;
+    auto it = have.find(key);
+    if (it == have.end()) { ++misses; return false; }
+    ++hits;
+    val = it->second;
+    return true;
+  }
+  void put(const std::string& key, const std::string& val) {
+    if (!on || key.empty() || val.find_first_of("\t\n") != std::string::npos) return;
+    if (have.emplace(key, val).second) fresh += key + "\t" + val + "\n";
+  }
+  std::string shapePath(const std::string& key) const { return dir + "/shape/" + key + ".bin"; }
+  bool getShape(const std::string& key, TopoDS_Shape& s) const {
+    if (!on) return false;
+    const std::string p = shapePath(key);
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return false;
+    try {
+      if (!BinTools::Read(s, p.c_str()) || s.IsNull()) return false;
+    } catch (const Standard_Failure&) {
+      return false;
+    }
+    std::filesystem::last_write_time(p, std::filesystem::file_time_type::clock::now(), ec);
+    return true;
+  }
+  void putShape(const std::string& key, const TopoDS_Shape& s) const {
+    if (!on) return;
+    const std::string p = shapePath(key), tmp = p + "." + std::to_string(getpid());
+    try {
+      if (BinTools::Write(s, tmp.c_str())) std::rename(tmp.c_str(), p.c_str());
+    } catch (const Standard_Failure&) {
+    }
+  }
+  // New answers are added to the file in one write; shapes not used for a
+  // month are dropped, and so is an answers file that has grown past 200 MB
+  // (the next build fills it again with what is still asked).
+  void close() {
+    if (!on) return;
+    std::error_code ec;
+    const std::string file = dir + "/answers.txt";
+    if (std::filesystem::exists(file, ec) && std::filesystem::file_size(file, ec) > 200u << 20)
+      std::filesystem::remove(file, ec);
+    if (!fresh.empty()) {
+      std::ofstream o(file, std::ios::app);
+      o << fresh;
+    }
+    const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 30);
+    for (const auto& e : std::filesystem::directory_iterator(dir + "/shape", ec)) {
+      std::error_code e2;
+      if (std::filesystem::last_write_time(e.path(), e2) < old && !e2)
+        std::filesystem::remove(e.path(), e2);
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------
+// A pool of forked workers. The shapes are built once, in this process; every
+// question about them after that is independent of the others, so the
+// questions are shared out among children that each inherit the shapes as
+// they stand. A child takes the next task not yet taken (a counter in shared
+// memory), appends "index status length\n" and the task's text to its own
+// file, and exits; the parent reads the files back in task order. QFOLD_JOBS
+// sets the number of workers (1: no forking at all).
+
+typedef std::function<std::string()> Task;
+
+static int poolWorkers(size_t tasks) {
+  long n = static_cast<long>(std::thread::hardware_concurrency());
+  if (const char* e = std::getenv("QFOLD_JOBS")) n = std::atol(e);
+  if (n < 1) n = 1;
+  return static_cast<int>(std::min<size_t>(static_cast<size_t>(n), tasks));
+}
+
+static std::string runTask(const Task& t, bool& failed, size_t index = 0) {
+  failed = false;
+  try {
+    if (!std::getenv("QFOLD_TIME")) return t();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string s = t();
+    std::cerr << "task " << index << " "
+              << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
+              << " s\n";
+    return s;
+  } catch (const Standard_Failure& e) {
+    failed = true;
+    return std::string("OCCT: ") + e.GetMessageString();
+  } catch (const std::exception& e) {
+    failed = true;
+    return e.what();
+  }
+}
+
+static std::vector<std::string> runPool(const std::vector<Task>& tasks,
+                                        const std::string& scratch) {
+  std::vector<std::string> got(tasks.size());
+  const int n = poolWorkers(tasks.size());
+  if (n <= 1) {
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      bool failed;
+      got[i] = runTask(tasks[i], failed, i);
+      if (failed) throw std::runtime_error(got[i]);
+    }
+    return got;
+  }
+  void* mem = mmap(nullptr, sizeof(std::atomic<size_t>), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED) throw std::runtime_error("worker pool: mmap failed");
+  std::atomic<size_t>* next = new (mem) std::atomic<size_t>(0);
+  std::vector<pid_t> kids;
+  auto file = [&](int k) { return scratch + "." + std::to_string(k); };
+  std::cout.flush();
+  std::cerr.flush();
+  for (int k = 0; k < n; ++k) {
+    const pid_t pid = fork();
+    if (pid < 0) break;  // fewer workers; the ones that started take all the tasks
+    if (pid == 0) {
+      std::ofstream o(file(k), std::ios::binary);
+      for (size_t i; (i = next->fetch_add(1)) < tasks.size();) {
+        bool failed;
+        const std::string s = runTask(tasks[i], failed, i);
+        o << i << " " << (failed ? 1 : 0) << " " << s.size() << "\n" << s;
+        o.flush();
+      }
+      o.close();
+      _exit(o ? 0 : 3);
+    }
+    kids.push_back(pid);
+  }
+  bool died = kids.empty();
+  for (pid_t pid : kids) {
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) died = true;
+  }
+  munmap(mem, sizeof(std::atomic<size_t>));
+  std::vector<bool> have(tasks.size(), false);
+  std::string error;
+  for (size_t k = 0; k < kids.size(); ++k) {
+    std::ifstream in(file(static_cast<int>(k)), std::ios::binary);
+    size_t i, len;
+    int failed;
+    while (in >> i >> failed >> len) {
+      in.get();
+      std::string s(len, '\0');
+      in.read(&s[0], static_cast<std::streamsize>(len));
+      if (!in || i >= tasks.size()) break;
+      if (failed && error.empty()) error = s;
+      got[i] = s;
+      have[i] = true;
+    }
+    in.close();
+    std::remove(file(static_cast<int>(k)).c_str());
+  }
+  if (!error.empty()) throw std::runtime_error(error);
+  for (size_t i = 0; i < tasks.size(); ++i)
+    if (!have[i])
+      throw std::runtime_error(died ? "a kernel worker died (task " + std::to_string(i) + ")"
+                                    : "a kernel worker left a task undone");
+  return got;
+}
+
+// ---------------------------------------------------------------------------
 
 int main(int argc, char** argv) {
   if (argc != 2) {
@@ -992,15 +1293,42 @@ int main(int argc, char** argv) {
     J job = JParser(text).value();
     resultPath = job["result"].str();
 
+    Cache cache;
+    if (job["cache"].kind == J::STR && !job["cache"].s.empty()) cache.open(job["cache"].s);
+    const bool timed = std::getenv("QFOLD_TIME") != nullptr;  // times, to stderr
+    const auto began = std::chrono::steady_clock::now();
+    auto since = [&]() {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    };
+
     std::map<std::string, TopoDS_Shape> bodies, instances;
+    // A body's hash and a placed instance's, for the cache. Two maps: an
+    // instance may carry its body's name.
+    std::map<std::string, std::string> bodyKeys, keys;
     std::map<std::string, double> partsVolume;  // sum over unfused parts
     std::vector<std::string> order;
     for (size_t k = 0; k < job["bodies"].size(); ++k) {
       const J& b = job["bodies"][k];
       const std::string name = b["name"].str();
       TopoDS_Shape shape;
-      if (b.has("step")) {
+      std::string key, pv;
+      {  // the hash names the body whether or not anything is kept
+        std::string def = CACHE_SALT;
+        canon(b, def, "name");
+        if (b.has("step")) {  // the file itself stands for its contents
+          std::error_code ec;
+          const std::filesystem::path f(b["step"].str());
+          def += std::to_string(static_cast<unsigned long long>(std::filesystem::file_size(f, ec))) + "@" +
+                 std::to_string(static_cast<long long>(
+                     std::filesystem::last_write_time(f, ec).time_since_epoch().count()));
+        }
+        key = bodyKeys[name] = hashOf(def);
+      }
+      if (cache.getShape(key, shape) && (b.has("step") || cache.get("pv|" + key, pv))) {
+        if (!b.has("step")) partsVolume[name] = std::stod(pv);
+      } else if (b.has("step")) {
         shape = stepShape(b["step"].str(), b["path"]);
+        cache.putShape(key, shape);
       } else {
         std::vector<TopoDS_Shape> parts;
         for (size_t i = 0; i < b["plates"].size(); ++i) parts.push_back(makePlate(b["plates"][i]));
@@ -1015,6 +1343,8 @@ int main(int argc, char** argv) {
         }
         partsVolume[name] = sum;
         shape = fuseAll(parts);
+        cache.put("pv|" + key, exact(sum));
+        cache.putShape(key, shape);
       }
       if (bodies.count(name)) throw std::runtime_error("duplicate body: " + name);
       bodies[name] = shape;
@@ -1025,7 +1355,26 @@ int main(int argc, char** argv) {
       auto it = bodies.find(i["body"].str());
       if (it == bodies.end()) throw std::runtime_error("instance of unknown body: " + i["body"].str());
       instances[i["name"].str()] = it->second.Moved(TopLoc_Location(trsfFrom(i["place"])));
+      {
+        std::string at = bodyKeys[i["body"].str()] + "@";
+        canon(i["place"], at);
+        keys[i["name"].str()] = hashOf(at);
+      }
     }
+    if (timed) std::cerr << "kernel: " << since() << " s  bodies built or read back\n";
+    // The name of an answer about one or two placed bodies: the cache's, and
+    // how a question asked twice in one job is known to be one.
+    // A name is an instance's first and a body's second, as in `one` below.
+    auto keyOf = [&](const std::string& n) -> const std::string& {
+      auto it = keys.find(n);
+      if (it != keys.end()) return it->second;
+      auto jt = bodyKeys.find(n);
+      if (jt == bodyKeys.end()) throw std::runtime_error("unknown instance or body: " + n);
+      return jt->second;
+    };
+    auto K = [&](const std::string& kind, const std::string& a, const std::string& b = "") {
+      return kind + "|" + keyOf(a) + (b.empty() ? "" : "|" + keyOf(b));
+    };
     auto one = [&](const std::string& n) -> TopoDS_Shape {
       auto it = instances.find(n);
       if (it != instances.end()) return it->second;
@@ -1049,9 +1398,240 @@ int main(int argc, char** argv) {
     };
 
     const J& out = job["outputs"];
+    const std::string scratch = resultPath + ".pool";
+    auto names = [&](const J& ref) -> std::vector<std::string> {
+      std::vector<std::string> v;
+      if (ref.kind == J::STR) v.push_back(ref.s);
+      else
+        for (size_t k = 0; k < ref.size(); ++k) v.push_back(ref[k].str());
+      return v;
+    };
+
+    // Everything below is independent work on shapes that are already built,
+    // so it is handed to a pool of forked workers (see runPool). Each task
+    // returns text; the parent puts the pieces in the result in job order.
+    std::vector<Task> tasks;
+    auto add = [&](Task t, const std::string& what = "") {
+      if (timed) std::cerr << "task " << tasks.size() << " is " << what << "\n";
+      tasks.push_back(std::move(t));
+      return tasks.size() - 1;
+    };
+    // An answer: had already (the cache), or a task for the first pool or the second.
+    struct Ans { std::string val, key; size_t task = 0; int pool = 0; };
+    std::vector<Ans> ans;
+    std::vector<Task> more;
+    std::map<std::string, size_t> asked;  // the same question twice in a job is one task
+    auto ask = [&](const std::string& key, Task t, const std::string& what = "", int pool = 1) {
+      if (!key.empty()) {
+        auto it = asked.find(key);
+        if (it != asked.end()) return it->second;
+        asked[key] = ans.size();
+      }
+      Ans a;
+      a.key = key;
+      if (!cache.get(key, a.val)) {
+        a.pool = pool;
+        if (pool == 1) a.task = add(std::move(t), what);
+        else {
+          a.task = more.size();
+          more.push_back(std::move(t));
+        }
+      }
+      ans.push_back(a);
+      return ans.size() - 1;
+    };
+    auto settle = [&](int pool, const std::vector<std::string>& got) {
+      for (Ans& a : ans)
+        if (a.pool == pool) {
+          a.val = got[a.task];
+          cache.put(a.key, a.val);
+          a.pool = 0;
+        }
+    };
+
+    // The assembly STEP is the longest single task, so it goes first.
+    std::vector<size_t> tStep(out["step"].size());
+    auto stepTask = [&](size_t k) {
+      return ask("", [&, k]() -> std::string {
+        const J& s = out["step"][k];
+        if (s.has("tree")) writeStepTree(s["tree"], bodies, s["path"].str());
+        else
+          writeStep(geom(s["geom"]), s["path"].str(),
+                    s["product"].kind == J::STR ? s["product"].str() : "part");
+        return readbackJson(s["path"].str());
+      });
+    };
+    for (size_t k = 0; k < out["step"].size(); ++k)
+      if (out["step"][k].has("tree")) tStep[k] = stepTask(k);
+    for (size_t k = 0; k < out["step"].size(); ++k)
+      if (!out["step"][k].has("tree")) tStep[k] = stepTask(k);
+
+    std::vector<size_t> tBody(order.size());
+    for (size_t k = 0; k < order.size(); ++k)
+      tBody[k] = ask("m|" + bodyKeys[order[k]], [&, k]() { return measureOf(bodies[order[k]]).pack(); });
+
+    // A measured group is measured member by member and summed.
+    std::vector<std::vector<size_t>> tMeasure(out["measure"].size());
+    for (size_t k = 0; k < out["measure"].size(); ++k)
+      for (const std::string& n : names(out["measure"][k]["geom"]))
+        tMeasure[k].push_back(ask(K("m", n), [&, n]() { return measureOf(one(n)).pack(); }));
+
+    std::vector<size_t> tStl(out["stl"].size()), tFlat(out["flat_outline"].size()),
+        tView(out["views"].size());
+    for (size_t k = 0; k < out["stl"].size(); ++k)
+      tStl[k] = ask("", [&, k]() {
+        const J& s = out["stl"][k];
+        writeStl(geom(s["geom"]), s["path"].str(), s["deflection"].num(0.05));
+        return quote(s["path"].str());
+      });
+    for (size_t k = 0; k < out["flat_outline"].size(); ++k)
+      tFlat[k] = ask("", [&, k]() {
+        const J& s = out["flat_outline"][k];
+        return flatOutlineJson(one(s["body"].str()), s["z"].num(0.0));
+      });
+    for (size_t k = 0; k < out["views"].size(); ++k)
+      tView[k] = ask("", [&, k]() {
+        const J& v = out["views"][k];
+        return hlrJson(geom(v["geom"]), V3(v["toward"]), V3(v["right"]));
+      });
+
+    // Pairs. A pair's two sides are lists of placed bodies. Overlap is the sum
+    // of the overlaps of its members, and the closest distance the least of
+    // theirs, so each is asked member against member, and only where the
+    // members' boxes say it could matter: no overlap between two whose boxes
+    // are apart, no distance search for two whose boxes are farther apart
+    // than a distance already found.
+    std::map<std::string, Bnd_Box> boxes;
+    auto boxOf = [&](const std::string& n) -> const Bnd_Box& {
+      auto it = boxes.find(n);
+      if (it != boxes.end()) return it->second;
+      Bnd_Box bx;
+      BRepBndLib::Add(one(n), bx, Standard_False);
+      bx.Enlarge(1e-3);
+      return boxes.emplace(n, bx).first->second;
+    };
+    struct Sub { std::string a, b; double lb; size_t task; bool asked; };
+    struct PairPlan {
+      std::vector<size_t> common;
+      std::vector<Sub> dist;
+      bool wantDist;
+      double enough = -1;  // >= 0: distances at or past this need not be exact
+    };
+    std::vector<PairPlan> plan(out["pairs"].size());
+    // The closest distance between a and b. With `enough` >= 0 the search is
+    // only among the faces of each that lie within `enough` of the other's
+    // box: anything farther cannot bring the answer under `enough`. "far"
+    // means nothing lies that near.
+    auto nearFaces = [&](const TopoDS_Shape& s, const Bnd_Box& other, double enough,
+                         TopoDS_Compound& c) {
+      BRep_Builder bb;
+      bb.MakeCompound(c);
+      int n = 0;
+      for (TopExp_Explorer e(s, TopAbs_FACE); e.More(); e.Next()) {
+        Bnd_Box fb;
+        BRepBndLib::Add(e.Current(), fb, Standard_False);
+        if (fb.IsVoid() || fb.Distance(other) >= enough) continue;
+        bb.Add(c, e.Current());
+        ++n;
+      }
+      return n;
+    };
+    auto distText = [&](const std::string& a, const std::string& b,
+                        double enough) -> std::string {
+      TopoDS_Shape sa = one(a), sb = one(b);
+      if (enough >= 0) {
+        TopoDS_Compound ca, cb;
+        if (nearFaces(sa, boxOf(b), enough, ca) == 0) return "far";
+        Bnd_Box near;
+        BRepBndLib::Add(ca, near, Standard_False);
+        if (nearFaces(sb, near, enough, cb) == 0) return "far";
+        sa = ca, sb = cb;
+      }
+      BRepExtrema_DistShapeShape d(sa, sb);
+      if (!d.IsDone()) return "0";
+      std::string s = "1 " + exact(d.Value());
+      if (d.NbSolution() > 0) {
+        const gp_Pnt p = d.PointOnShape1(1), q = d.PointOnShape2(1);
+        for (double x : {p.X(), p.Y(), p.Z(), q.X(), q.Y(), q.Z()}) s += " " + exact(x);
+      }
+      return s;
+    };
+    for (size_t k = 0; k < out["pairs"].size(); ++k) {
+      const J& p = out["pairs"][k];
+      PairPlan& pl = plan[k];
+      pl.wantDist = p["distance"].truthy(true);  // "distance": false: overlap only
+      const std::vector<std::string> A = names(p["a"]), B = names(p["b"]);
+      for (const std::string& a : A)
+        for (const std::string& b : B) {
+          const Bnd_Box &ba = boxOf(a), &bb = boxOf(b);
+          const bool apart = ba.IsOut(bb);
+          if (!apart)
+            pl.common.push_back(  // a with b overlaps as b with a: one name for both
+                ask(keyOf(a) < keyOf(b) ? K("o", a, b) : K("o", b, a),
+                    [&, a, b]() { return exact(commonVolume(one(a), one(b))); },
+                    "overlap " + a + " | " + b));
+          if (pl.wantDist) pl.dist.push_back({a, b, apart ? ba.Distance(bb) : 0.0, 0, false});
+        }
+      std::sort(pl.dist.begin(), pl.dist.end(),
+                [](const Sub& x, const Sub& y) { return x.lb < y.lb; });
+      pl.enough = p["enough"].num(-1.0);
+      if (pl.enough >= 0) {
+        // Every member pair whose boxes are nearer than `enough`, exactly;
+        // the others are known to be at least their boxes' distance apart.
+        for (Sub& s : pl.dist) {
+          if (s.lb >= pl.enough) break;
+          const std::string a = s.a, b = s.b;
+          const double enough = pl.enough;
+          s.task = ask(K("d" + exact(enough), a, b),
+                       [&, a, b, enough]() { return distText(a, b, enough); },
+                       "distance " + a + " | " + b);
+          s.asked = true;
+        }
+      } else if (!pl.dist.empty()) {
+        // First the member pair whose boxes are closest; the rest after it,
+        // if their boxes are closer than what that one finds.
+        const std::string a = pl.dist[0].a, b = pl.dist[0].b;
+        pl.dist[0].task = ask(K("d", a, b), [&, a, b]() { return distText(a, b, -1.0); },
+                              "distance " + a + " | " + b);
+        pl.dist[0].asked = true;
+      }
+    }
+
+    if (timed)
+      std::cerr << "kernel: " << since() << " s  " << tasks.size() << " tasks to do, "
+                << cache.hits << " answers had already\n";
+    settle(1, runPool(tasks, scratch + "1"));
+
+    struct Dist { bool ok = false; double d = 0; std::vector<double> pts; };
+    auto readDist = [](const std::string& s) {
+      Dist r;
+      std::istringstream in(s);
+      int ok = 0;
+      in >> ok;
+      if (!ok) return r;
+      r.ok = true;
+      in >> r.d;
+      double x;
+      while (in >> x) r.pts.push_back(x);
+      return r;
+    };
+    for (PairPlan& pl : plan) {
+      if (pl.dist.empty() || pl.enough >= 0) continue;
+      const Dist first = readDist(ans[pl.dist[0].task].val);
+      for (size_t i = 1; i < pl.dist.size(); ++i) {
+        Sub& s = pl.dist[i];
+        if (first.ok && s.lb >= first.d) break;  // sorted: the rest are farther still
+        const std::string a = s.a, b = s.b;
+        s.task = ask(K("d", a, b), [&, a, b]() { return distText(a, b, -1.0); }, "", 2);
+        s.asked = true;
+      }
+    }
+    settle(2, runPool(more, scratch + "2"));
+    if (timed) std::cerr << "kernel: " << since() << " s  tasks done\n";
+
     res << "{\"ok\":true,\"bodies\":{";
     for (size_t k = 0; k < order.size(); ++k) {
-      std::string m = measureJson(bodies[order[k]]);
+      std::string m = Measure::unpack(ans[tBody[k]].val).json();
       auto pv = partsVolume.find(order[k]);
       if (pv != partsVolume.end())
         m = m.substr(0, m.size() - 1) + ",\"parts_volume\":" + fmt(pv->second) + "}";
@@ -1061,8 +1641,13 @@ int main(int argc, char** argv) {
 
     res << ",\"measure\":{";
     for (size_t k = 0; k < out["measure"].size(); ++k) {
-      const J& m = out["measure"][k];
-      res << (k ? "," : "") << quote(m["name"].str()) << ":" << measureJson(geom(m["geom"]));
+      Measure sum;
+      for (size_t i = 0; i < tMeasure[k].size(); ++i) {
+        const Measure m = Measure::unpack(ans[tMeasure[k][i]].val);
+        if (i == 0) sum = m;
+        else sum.add(m);
+      }
+      res << (k ? "," : "") << quote(out["measure"][k]["name"].str()) << ":" << sum.json();
     }
     res << "}";
 
@@ -1074,61 +1659,61 @@ int main(int argc, char** argv) {
     res << "}";
 
     res << ",\"step\":[";
-    for (size_t k = 0; k < out["step"].size(); ++k) {
-      const J& s = out["step"][k];
-      if (s.has("tree")) {
-        writeStepTree(s["tree"], bodies, s["path"].str());
-      } else {
-        writeStep(geom(s["geom"]), s["path"].str(),
-                  s["product"].kind == J::STR ? s["product"].str() : "part");
-      }
-      res << (k ? "," : "") << readbackJson(s["path"].str());
-    }
-    res << "]";
-
-    res << ",\"stl\":[";
-    for (size_t k = 0; k < out["stl"].size(); ++k) {
-      const J& s = out["stl"][k];
-      writeStl(geom(s["geom"]), s["path"].str(), s["deflection"].num(0.05));
-      res << (k ? "," : "") << quote(s["path"].str());
-    }
-    res << "]";
-
-    res << ",\"flat_outline\":{";
-    for (size_t k = 0; k < out["flat_outline"].size(); ++k) {
-      const J& s = out["flat_outline"][k];
-      res << (k ? "," : "") << quote(s["body"].str()) << ":"
-          << flatOutlineJson(one(s["body"].str()), s["z"].num(0.0));
-    }
-    res << "}";
-
-    res << ",\"views\":{";
-    for (size_t k = 0; k < out["views"].size(); ++k) {
-      const J& v = out["views"][k];
-      res << (k ? "," : "") << quote(v["name"].str()) << ":"
-          << hlrJson(geom(v["geom"]), V3(v["toward"]), V3(v["right"]));
-    }
+    for (size_t k = 0; k < tStep.size(); ++k) res << (k ? "," : "") << ans[tStep[k]].val;
+    res << "],\"stl\":[";
+    for (size_t k = 0; k < tStl.size(); ++k) res << (k ? "," : "") << ans[tStl[k]].val;
+    res << "],\"flat_outline\":{";
+    for (size_t k = 0; k < tFlat.size(); ++k)
+      res << (k ? "," : "") << quote(out["flat_outline"][k]["body"].str()) << ":" << ans[tFlat[k]].val;
+    res << "},\"views\":{";
+    for (size_t k = 0; k < tView.size(); ++k)
+      res << (k ? "," : "") << quote(out["views"][k]["name"].str()) << ":" << ans[tView[k]].val;
     res << "}";
 
     res << ",\"pairs\":[";
     for (size_t k = 0; k < out["pairs"].size(); ++k) {
       const J& p = out["pairs"][k];
-      const TopoDS_Shape a = geom(p["a"]), b = geom(p["b"]);
+      const PairPlan& pl = plan[k];
+      double vol = 0.0;
+      for (size_t t : pl.common) vol += std::stod(ans[t].val);
       res << (k ? "," : "") << "{\"a\":" << quote(label(p["a"])) << ",\"b\":"
-          << quote(label(p["b"])) << ",\"interference_volume\":" << fmt(commonVolume(a, b));
-      // "distance": false skips the closest-distance search (overlap only).
-      if (p["distance"].truthy(true)) {
-        BRepExtrema_DistShapeShape d(a, b);
-        res << ",\"min_distance\":" << fmt(d.IsDone() ? d.Value() : -1.0);
-        if (d.IsDone() && d.NbSolution() > 0)
-          res << ",\"closest\":[" << pt3(d.PointOnShape1(1)) << "," << pt3(d.PointOnShape2(1))
-              << "]";
+          << quote(label(p["b"])) << ",\"interference_volume\":" << fmt(vol);
+      if (pl.wantDist) {
+        // The least of what was measured, and of the boxes' distances of what
+        // was not: when a box's is the least, the answer is "at least" that.
+        Dist best;
+        double floor = -1.0;
+        for (size_t i = 0; i < pl.dist.size(); ++i) {
+          const Sub& s = pl.dist[i];
+          std::string text;
+          if (s.asked) text = ans[s.task].val;
+          if (pl.enough >= 0 && (!s.asked || text == "far")) {
+            const double lb = s.asked ? std::max(s.lb, pl.enough) : s.lb;
+            if (floor < 0 || lb < floor) floor = lb;
+            continue;
+          }
+          if (!s.asked) continue;
+          const Dist d = readDist(text);
+          if (d.ok && pl.enough >= 0 && d.d >= pl.enough) {  // found only among the near faces
+            if (floor < 0 || pl.enough < floor) floor = pl.enough;
+            continue;
+          }
+          if (d.ok && (!best.ok || d.d < best.d)) best = d;
+        }
+        const bool bound = floor >= 0 && (!best.ok || floor < best.d);
+        res << ",\"min_distance\":" << fmt(bound ? floor : best.ok ? best.d : -1.0);
+        if (bound) res << ",\"at_least\":true";
+        else if (best.pts.size() == 6)
+          res << ",\"closest\":[[" << fmt(best.pts[0]) << "," << fmt(best.pts[1]) << ","
+              << fmt(best.pts[2]) << "],[" << fmt(best.pts[3]) << "," << fmt(best.pts[4]) << ","
+              << fmt(best.pts[5]) << "]]";
       } else {
         res << ",\"min_distance\":null";
       }
       res << "}";
     }
     res << "]}";
+    cache.close();
     ok = true;
   } catch (const Standard_Failure& e) {
     res.str("");
