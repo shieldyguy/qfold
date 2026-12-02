@@ -217,7 +217,10 @@ def wrap(s: str, n: int) -> list[str]:
 
 
 def frame(sh: Sheet, title: str, part: str, sheet_no: int | None, of: int | None, material: str,
-          notes: list[str], scale: str, rev: str = "A"):
+          notes: list[str], scale: str, rev: str = "A", note_size: float = 2.35,
+          cap_size: float = 1.9, wrap_at: int = 118):
+    """note_size and cap_size are the notes' and the title block captions' text
+    heights (mm on the sheet); wrap_at is the notes' line length in characters."""
     m = 10.0
     sh.rect(m, m, sh.w - 2 * m, sh.h - 2 * m, "frame")
     # Title block, bottom right.
@@ -230,25 +233,26 @@ def frame(sh: Sheet, title: str, part: str, sheet_no: int | None, of: int | None
     sh.line(bx + 140, by + 12, bx + 140, by + bh, "grid")
     sh.text(bx + 3, by + 8.4, title, 5.0, weight="bold")
     sh.text(bx + bw - 3, by + 8.4, "qfold", 3.4, "end")
-    sh.text(bx + 3, by + 17, "PART", 1.9)
+    sh.text(bx + 3, by + 17, "PART", cap_size)
     sh.text(bx + 3, by + 21.5, part, 3.2, weight="bold")
-    sh.text(bx + 3, by + 29, "MATERIAL", 1.9)
+    sh.text(bx + 3, by + 29, "MATERIAL", cap_size)
     sh.text(bx + 3, by + 33.5, material, 2.6)
-    sh.text(bx + 108, by + 17, "SCALE", 1.9)
+    sh.text(bx + 108, by + 17, "SCALE", cap_size)
     sh.text(bx + 108, by + 21.5, scale, 3.2)
-    sh.text(bx + 108, by + 29, "UNITS", 1.9)
+    sh.text(bx + 108, by + 29, "UNITS", cap_size)
     sh.text(bx + 108, by + 33.5, "mm", 3.0)
-    sh.text(bx + 143, by + 17, "SHEET", 1.9)
+    sh.text(bx + 143, by + 17, "SHEET", cap_size)
     sh.text(bx + 143, by + 21.5, f"{sheet_no} of {of}" if sheet_no else SHEET_NO, 3.2)
-    sh.text(bx + 143, by + 29, "REV / DATE", 1.9)
+    sh.text(bx + 143, by + 29, "REV / DATE", cap_size)
     sh.text(bx + 143, by + 33.5, f"{rev}  {_dt.date.today().isoformat()}", 2.6)
     # Notes, above the title block.
     lines = []
     for i, n in enumerate(notes):
-        for j, part_line in enumerate(wrap(n, 118)):
+        for j, part_line in enumerate(wrap(n, wrap_at)):
             lines.append((f"{i + 1}. " if j == 0 else "    ") + part_line)
-    ny = by - 3 - 4.0 * len(lines)
-    sh.text(bx, ny - 2, "NOTES", 2.8, weight="bold")
+    lh = max(4.0, note_size * 1.7)
+    ny = by - 3 - lh * len(lines)
+    sh.text(bx, ny - 2, "NOTES", max(2.8, note_size), weight="bold")
     for i, line in enumerate(lines):
-        sh.text(bx, ny + 3.6 + i * 4.0, line, 2.35)
+        sh.text(bx, ny + 3.6 + i * lh, line, note_size)
     sh.notes_top = ny - 6  # nothing else should be drawn right of bx below this

@@ -44,8 +44,9 @@ def common_notes(b) -> list[str]:
 # ------------------------------------------------------------- flat patterns
 
 def draw_flat(sh: Sheet, fp: FlatPattern, x0: float, y0: float, s: float, label: str,
-              tags: dict[str, str]):
-    """Draw a flat pattern with its top-left at paper (x0, y0)."""
+              tags: dict[str, str], bend_labels: bool = True):
+    """Draw a flat pattern with its top-left at paper (x0, y0). bend_labels
+    False leaves the bends' tags to the caller (to keep them off holes)."""
     H = fp.size[1]
 
     def P(p):
@@ -65,6 +66,8 @@ def draw_flat(sh: Sheet, fp: FlatPattern, x0: float, y0: float, s: float, label:
         mid = ((pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2)
         vertical = abs(pa[0] - pb[0]) < abs(pa[1] - pb[1])
         txt = f"{tags[b.name]} {b.direction} {b.angle:g}°"
+        if not bend_labels:
+            continue
         if vertical:
             sh.text(mid[0] - 1.2, mid[1], txt, 2.3, "middle", rot=-90, cls="bt")
         else:
